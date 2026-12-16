@@ -1,0 +1,79 @@
+"""
+ROI red-band stability per daytime window (values for the Fig. 4b paragraph).
+
+For every image: mean red value inside the ROI, scaled to 0-1 (/255).
+Images are grouped into six 2-hour daytime windows by capture time, and
+for each window the script reports n, median, IQR (Q3 - Q1) and the
+number of outliers beyond 1.5 x IQR (the default box-plot whisker rule).
+
+Run:  python roi_red_band_windows.py
+Output: printed table + roi_red_band_windows.csv + roi_red_band_per_image.csv
+"""
+import os, re, glob
+from datetime import datetime
+import numpy as np
+import pandas as pd
+import cv2
+
+# ---------------- settings: check these ----------------
+IMG_FOLDER = "/Users/egasarmando/Desktop/Filter_exp2/"
+# ROI as fractions of width/height (x0, y0, x1, y1). Use the SAME ROI as Fig. 4b.
+ROI = (0.25, 0.25, 0.75, 0.75)
+WINDOWS = [("06:00–08:00", 6, 8), ("08:00–10:00", 8, 10), ("10:00–12:00", 10, 12),
+           ("12:00–14:00", 12, 14), ("14:00–16:00", 14, 16), ("16:00–18:00", 16, 18)]
+# -------------------------------------------------------
+
+PATTERNS = [  # capture time read from the file name
+    (r"(\d{8})[_\-T ]?(\d{6})", "%Y%m%d%H%M%S"),
+    (r"(\d{4}-\d{2}-\d{2})[_\-T ](\d{2}[\-_:]?\d{2}[\-_:]?\d{2})", None),
+]
+
+def capture_time(path):
+    name = os.path.basename(path)
+    for pat, fmt in PATTERNS:
+        m = re.search(pat, name)
+        if m:
+            d, t = m.group(1).replace("-", ""), re.sub(r"\D", "", m.group(2))
+            try:
+                return datetime.strptime(d + t, "%Y%m%d%H%M%S"), "filename"
+            except ValueError:
+                pass
+    return datetime.fromtimestamp(os.path.getmtime(path)), "file-date"
+
+rows = []
+files = [f for ext in ("png", "jpg", "jpeg", "PNG", "JPG", "JPEG")
+         for f in glob.glob(os.path.join(IMG_FOLDER, "**", f"*.{ext}"), recursive=True)]
+for f in sorted(files):
+    img = cv2.imread(f)
+    if img is None:
+        print("could not read:", f); continue
+    h, w = img.shape[:2]
+    x0, y0, x1, y1 = (int(ROI[0]*w), int(ROI[1]*h), int(ROI[2]*w), int(ROI[3]*h))
+    red = img[y0:y1, x0:x1, 2].astype(float) / 255.0          # OpenCV is BGR
+    t, src = capture_time(f)
+    rows.append({"file": f, "time": t, "time_source": src, "red_roi": red.mean(),
+                 "saturated_pct": 100 * (red >= 1.0).mean()})
+
+df = pd.DataFrame(rows)
+if df.empty:
+    raise SystemExit("No images found - check IMG_FOLDER.")
+if (df["time_source"] == "file-date").any():
+    print(f"WARNING: {(df.time_source == 'file-date').sum()} images had no time in the "
+          "file name; their file-modified time was used. Check these.")
+
+hour = df["time"].dt.hour + df["time"].dt.minute / 60
+df["window"] = None
+for lab, a, b in WINDOWS:
+    df.loc[(hour >= a) & (hour < b), "window"] = lab
+df.to_csv("roi_red_band_per_image.csv", index=False)
+
+def stats(x):
+    q1, q3 = x.quantile([0.25, 0.75]); iqr = q3 - q1
+    out = ((x < q1 - 1.5 * iqr) | (x > q3 + 1.5 * iqr)).sum()
+    return pd.Series({"n": len(x), "median": x.median(), "IQR": iqr, "outliers": int(out)})
+
+res = (df.dropna(subset=["window"]).groupby("window")["red_roi"].apply(stats).unstack()
+         .reindex([w[0] for w in WINDOWS]))
+res.to_csv("roi_red_band_windows.csv")
+print("\nROI red band (0-1) per window\n", res.round(3).to_string())
+print(f"\nImages outside the six windows: {df['window'].isna().sum()}")
